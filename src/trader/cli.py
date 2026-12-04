@@ -997,6 +997,140 @@ async def _resolve(client: SaxoClient, symbol: str, asset_type: str | None) -> I
         ) from exc
 
 
+#: largest S&P 500 / Nasdaq-100 weights that report after the close or before the
+#: open; the default universe for `trader data edgar` and `trader research earnings`
+MEGA_CAPS = (
+    "NVDA",
+    "AAPL",
+    "MSFT",
+    "AMZN",
+    "GOOGL",
+    "META",
+    "AVGO",
+    "TSLA",
+    "JPM",
+    "LLY",
+    "NFLX",
+    "ORCL",
+)
+
+
+def _cmd_data_edgar(settings: Settings, args) -> int:
+    """Import 8-K Item 2.02 (earnings release) timestamps from SEC EDGAR."""
+    _require_data_extra()
+    import httpx  # noqa: PLC0415
+
+    from trader.data import edgar  # noqa: PLC0415
+
+    tickers = [t.upper() for t in (args.tickers or MEGA_CAPS)]
+    try:
+        new = edgar.import_earnings(settings.data_dir, tickers)
+    except httpx.HTTPStatusError as exc:
+        raise UsageError(
+            f"EDGAR answered {exc.response.status_code}; if it is 403, set SEC_USER_AGENT "
+            "to 'name contact-email' as the SEC asks"
+        ) from exc
+    stored = edgar.read_earnings(settings.data_dir, tickers)
+    for ticker, group in stored.groupby("ticker"):
+        print(
+            f"{ticker:<6} {len(group):>4} releases  "
+            f"{group['accepted'].min():%Y-%m-%d} .. {group['accepted'].max():%Y-%m-%d}"
+        )
+    print(f"{len(new)} fetched; store: {edgar.earnings_path(settings.data_dir)}")
+    return 0
+
+
+def _local_series(settings: Settings, symbol: str, asset_type: str, horizon: int):
+    """Resolve a symbol from the instrument registry to its lake key, with no Saxo call."""
+    from trader.data.instruments import InstrumentRegistry  # noqa: PLC0415
+    from trader.data.lake import SeriesKey  # noqa: PLC0415
+
+    for record in InstrumentRegistry(settings.data_dir):
+        if record.asset_type == asset_type and record.symbol.upper() == symbol.upper():
+            return SeriesKey(asset_type, record.uic, horizon)
+    raise UsageError(f"{symbol} ({asset_type}) is not in the local instrument registry")
+
+
+def _cmd_research_earnings(settings: Settings, args) -> int:
+    """Event study: does the index keep moving after mega-cap earnings releases?"""
+    import json  # noqa: PLC0415
+
+    _, _, _, _, lake_mod = _require_data_extra()
+    from trader.data import edgar  # noqa: PLC0415
+    from trader.research.event_study import StudySpec, run_event_study  # noqa: PLC0415
+
+    horizon = parse_horizon(args.horizon)
+    key = _local_series(settings, args.symbol, args.asset_type, horizon)
+    bars = lake_mod.BarLake(settings.data_dir).read(key)
+    if bars.empty:
+        raise UsageError(f"no {args.horizon} bars for {args.symbol}; backfill them first")
+    tickers = [t.upper() for t in (args.tickers or MEGA_CAPS)]
+    events = edgar.read_earnings(settings.data_dir, tickers)
+    if events.empty:
+        raise UsageError("no earnings events stored; run: trader data edgar")
+    spec = StudySpec(
+        lag_minutes=args.lag,
+        pre_minutes=args.pre,
+        cluster_minutes=args.cluster,
+        bootstrap=args.bootstrap,
+        seed=args.seed,
+    )
+    report = run_event_study(bars, horizon, events, spec)
+    report["symbol"], report["tickers"] = args.symbol, tickers
+    _print_event_study(report)
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(report, indent=2, default=str))
+        print(f"report: {args.out}")
+    return 0
+
+
+def _print_event_study(report: dict) -> None:
+    ev, rx = report["events"], report["reaction"]
+    print(
+        f"{report['symbol']} {report['horizon_minutes']}m bars {report['bars']['first'][:10]}"
+        f" .. {report['bars']['last'][:10]}; {ev['releases']} releases -> {ev['clusters']} "
+        f"events, {ev['measured']} measured, {ev['placebos']} placebos"
+    )
+    print(
+        f"reaction to entry: events |{rx['event_mean_abs_bps']:.1f}| bp vs placebo "
+        f"|{rx['placebo_mean_abs_bps']:.1f}| bp; spread at entry {rx['mean_spread_bps']:.2f} bp"
+    )
+    head = (
+        f"{'window':<11}{'n':>4}{'cont bp':>9}{'t':>7}{'hit':>6}{'|ret| bp':>10}"
+        f"{'cost bp':>9}{'net bp':>8}{'plc cont':>10}{'plc |ret|':>10}{'p':>7}"
+    )
+    for name, rows in (
+        ("all events", report["all"]),
+        (f"big reactions (|reaction| >= {rx['big_threshold_bps']:.1f} bp)", report["big"]),
+    ):
+        print(f"\n{name}\n{head}")
+        for r in rows:
+            if "mean_cont_bps" not in r:
+                print(f"{r['window']:<11}{r['n']:>4}  (too few)")
+                continue
+            t = r["t_stat"] if r["t_stat"] is not None else float("nan")
+            print(
+                f"{r['window']:<11}{r['n']:>4}{r['mean_cont_bps']:>9.1f}{t:>7.2f}"
+                f"{r['hit_rate']:>6.2f}{r['mean_abs_ret_bps']:>10.1f}{r['mean_cost_bps']:>9.2f}"
+                f"{r['net_bps']:>8.1f}{r['placebo_mean_cont_bps']:>10.1f}"
+                f"{r['placebo_abs_ret_bps']:>10.1f}{r['p_value']:>7.3f}"
+            )
+    prof = report["profile"]
+    print("\n|bar return| around release (bar offset: event / placebo, bp)")
+    print(
+        "  ".join(
+            f"{k:+d}:{e:.1f}/{p:.1f}"
+            for k, e, p in zip(
+                prof["offset_bars"],
+                prof["event_abs_ret_bps"],
+                prof["placebo_abs_ret_bps"],
+                strict=True,
+            )
+        )
+    )
+
+
 def _parse_since(value: str | None) -> datetime | None:
     """Parse ``--since`` as a date, a timestamp, or a lookback like ``90d``."""
     from trader.service.inputs import parse_since  # noqa: PLC0415
@@ -1114,6 +1248,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="re-fetch every uic, not only those with no recorded symbol",
     )
+
+    edgar_p = data_sub.add_parser(
+        "edgar", help="import earnings-release timestamps (8-K Item 2.02) from SEC EDGAR"
+    )
+    edgar_p.add_argument("tickers", nargs="*", metavar="TICKER", help="default: mega-caps")
 
     sessions_p = data_sub.add_parser("sessions", help="inferred trading hours and real gaps")
     sessions_p.add_argument("symbol")
@@ -1365,6 +1504,22 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     tune_p.add_argument("--out", help="also write the full JSON report here")
 
+    research_p = sub.add_parser("research", help="event studies that measure an effect")
+    research_sub = research_p.add_subparsers(dest="research_command", required=True)
+    re_p = research_sub.add_parser(
+        "earnings", help="does an index keep moving after mega-cap earnings releases?"
+    )
+    re_p.add_argument("--symbol", default="US500.I")
+    re_p.add_argument("--asset-type", default="CfdOnIndex")
+    re_p.add_argument("--horizon", default="5m")
+    re_p.add_argument("--tickers", nargs="*", help="default: the stored mega-caps")
+    re_p.add_argument("--lag", type=int, default=10, help="minutes from release to entry")
+    re_p.add_argument("--pre", type=int, default=15, help="reference price this long before")
+    re_p.add_argument("--cluster", type=int, default=90, help="merge releases this close (min)")
+    re_p.add_argument("--bootstrap", type=int, default=2000, help="permutations for p")
+    re_p.add_argument("--seed", type=int, default=0)
+    re_p.add_argument("--out", type=_path, help="write the JSON report here")
+
     models_p = sub.add_parser("models", help="browse the trained-model registry")
     models_sub = models_p.add_subparsers(dest="models_command", required=True)
     models_sub.add_parser("list", help="every registered model")
@@ -1417,6 +1572,8 @@ def main(argv: list[str] | None = None) -> int:
                 return _cmd_data_coverage(settings, args)
             if args.data_command == "crypto":
                 return _cmd_data_crypto(settings, args)
+            if args.data_command == "edgar":
+                return _cmd_data_edgar(settings, args)
             if args.data_command == "symbols":
                 return asyncio.run(_cmd_data_symbols(settings, args))
             if args.data_command == "sessions":
@@ -1434,6 +1591,9 @@ def main(argv: list[str] | None = None) -> int:
             return asyncio.run(_cmd_train(settings, args))
         elif args.command == "tune":
             return asyncio.run(_cmd_tune(settings, args))
+        elif args.command == "research":
+            if args.research_command == "earnings":
+                return _cmd_research_earnings(settings, args)
         elif args.command == "models":
             if args.models_command == "list":
                 return _cmd_models_list(settings)
