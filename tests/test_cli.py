@@ -63,6 +63,13 @@ def test_backfill_accepts_several_horizons():
     assert args.horizon == "1m,5m,1h"
 
 
+def test_data_symbols_parses_the_refresh_flag():
+    args = _build_parser().parse_args(["data", "symbols", "--refresh"])
+    assert args.data_command == "symbols"
+    assert args.refresh is True
+    assert _build_parser().parse_args(["data", "symbols"]).refresh is False
+
+
 def test_depth_has_a_conservative_default_page_cap():
     """The spike should not pull a month of 1-minute bars unless asked to."""
     args = _build_parser().parse_args(["data", "depth", "AAPL:xnas"])
@@ -124,7 +131,28 @@ def test_coverage_lists_stored_series(capsys, monkeypatch, tmp_path):
 
     monkeypatch.setenv("TRADER_DATA_DIR", str(tmp_path))
     assert main(["data", "coverage"]) == 0
-    assert "Stock:211@1m" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "Stock:211@1m" in out
+    # no symbol recorded yet -> the command points at the fix
+    assert "trader data symbols" in out
+
+
+def test_coverage_shows_the_symbol_once_the_registry_knows_it(capsys, monkeypatch, tmp_path):
+    from trader.data.instruments import InstrumentRegistry
+    from trader.data.lake import BarLake, SeriesKey, bars_to_frame
+    from trader.saxo.charts import Bar
+
+    BarLake(tmp_path).write(
+        SeriesKey("CfdOnIndex", 4913, 1),
+        bars_to_frame(
+            [Bar(Time=datetime(2024, 3, 1, tzinfo=UTC), open=1.0, high=1.0, low=1.0, close=1.0)]
+        ),
+    )
+    InstrumentRegistry(tmp_path).put("CfdOnIndex", 4913, symbol="US500.I")
+
+    monkeypatch.setenv("TRADER_DATA_DIR", str(tmp_path))
+    assert main(["data", "coverage"]) == 0
+    assert "US500.I:CfdOnIndex:4913@1m" in capsys.readouterr().out
 
 
 # --------------------------------------------------------------------- backtest
@@ -264,3 +292,206 @@ def test_backtest_golden_run_prints_metrics_and_writes_a_report(capsys, monkeypa
     report = json.loads(out.read_text())
     assert report["config"]["labels"] == ["X"]
     assert "metrics" in report and "equity" in report
+
+
+# ------------------------------------------------------------------- features / labels / train
+
+
+def test_features_build_parses_context_and_flags():
+    args = _build_parser().parse_args(
+        ["features", "build", "--symbol", "AAPL", "--context", "15m,1h", "--persist"]
+    )
+    assert args.features_command == "build"
+    assert args.context == "15m,1h"
+    assert args.persist is True
+    assert args.feature_set == "price_v1"
+
+
+def test_labels_defaults():
+    args = _build_parser().parse_args(["labels", "--symbol", "AAPL"])
+    assert args.stop == 0.005 and args.take == 0.01 and args.max_bars == 24
+
+
+def test_train_requires_the_split_dates():
+    with pytest.raises(SystemExit):
+        _build_parser().parse_args(["train", "--symbol", "X"])
+
+    args = _build_parser().parse_args(
+        [
+            "train",
+            "--symbol",
+            "X",
+            "--symbol",
+            "Y",
+            "--feature-set",
+            "mtf_v1",
+            "--context",
+            "15m,1h",
+            "--window",
+            "48",
+            "--train-end",
+            "2025-04-01",
+            "--val-end",
+            "2025-06-01",
+            "--sample-weights",
+        ]
+    )
+    assert args.symbol == ["X", "Y"]
+    assert args.window == 48
+    assert args.sample_weights is True
+    assert args.epochs == 40
+
+
+def test_tune_parses_grid_and_cv_flags():
+    from trader.cli import _parse_grid
+
+    args = _build_parser().parse_args(
+        [
+            "tune",
+            "--symbol",
+            "US500",
+            "--asset-type",
+            "CfdOnIndex",
+            "--horizon",
+            "15m",
+            "--feature-set",
+            "mtf_v1",
+            "--context",
+            "1h,4h",
+            "--grid",
+            "window=16,32",
+            "--grid",
+            "stop=0.004,0.008",
+            "--folds",
+            "4",
+            "--fee-bps",
+            "0.2",
+            "--out",
+            "state/sweep.json",
+        ]
+    )
+    assert args.grid == ["window=16,32", "stop=0.004,0.008"]
+    assert args.folds == 4 and args.cv_mode == "rolling"
+    assert args.workers == 0
+    assert _parse_grid(args.grid) == {"window": [16, 32], "stop": [0.004, 0.008]}
+
+
+def test_tune_requires_a_grid():
+    with pytest.raises(SystemExit):
+        _build_parser().parse_args(["tune", "--symbol", "X"])
+
+
+def test_models_needs_a_subcommand():
+    with pytest.raises(SystemExit):
+        _build_parser().parse_args(["models"])
+    assert _build_parser().parse_args(["models", "show", "abc"]).model_id == "abc"
+
+
+def test_models_list_on_an_empty_registry_exits_one(capsys, monkeypatch, tmp_path):
+    monkeypatch.setenv("TRADER_DATA_DIR", str(tmp_path))
+    code = main(["models", "list"])
+    assert code == 1
+    assert "trader train" in capsys.readouterr().out
+
+
+@pytest.mark.slow
+def test_train_golden_run_registers_a_model(capsys, monkeypatch, tmp_path, seed_trainable_lake):
+    pytest.importorskip("torch")
+    seed_trainable_lake(tmp_path, bars=1600)
+    monkeypatch.setenv("TRADER_DATA_DIR", str(tmp_path))
+
+    code = main(
+        [
+            "train",
+            "--symbol",
+            "X",
+            "--uic",
+            "211",
+            "--asset-type",
+            "Stock",
+            "--horizon",
+            "5m",
+            "--stop",
+            "0.01",
+            "--take",
+            "0.01",
+            "--max-bars",
+            "6",
+            "--window",
+            "8",
+            "--train-end",
+            "2024-01-08",
+            "--val-end",
+            "2024-01-10",
+            "--hidden",
+            "8",
+            "--layers",
+            "1",
+            "--epochs",
+            "2",
+            "--batch-size",
+            "16",
+        ]
+    )
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "model_id: lstm-" in out
+
+    assert main(["models", "list"]) == 0
+    assert "lstm-" in capsys.readouterr().out
+
+
+@pytest.mark.slow
+def test_tune_golden_run_prints_a_ranked_table(capsys, monkeypatch, tmp_path, seed_trainable_lake):
+    pytest.importorskip("torch")
+    seed_trainable_lake(tmp_path, bars=4000)
+    monkeypatch.setenv("TRADER_DATA_DIR", str(tmp_path))
+    out_path = tmp_path / "sweep.json"
+
+    code = main(
+        [
+            "tune",
+            "--symbol",
+            "X",
+            "--uic",
+            "211",
+            "--asset-type",
+            "Stock",
+            "--horizon",
+            "5m",
+            "--stop",
+            "0.01",
+            "--take",
+            "0.01",
+            "--max-bars",
+            "6",
+            "--window",
+            "8",
+            "--hidden",
+            "8",
+            "--layers",
+            "1",
+            "--epochs",
+            "2",
+            "--batch-size",
+            "16",
+            "--folds",
+            "2",
+            "--train-days",
+            "8",
+            "--val-days",
+            "2",
+            "--test-days",
+            "1.5",
+            "--grid",
+            "threshold=0.0,0.3",
+            "--workers",
+            "1",
+            "--out",
+            str(out_path),
+        ]
+    )
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "Tuning sweep [lstm]: 2 configs" in out
+    assert out_path.is_file()

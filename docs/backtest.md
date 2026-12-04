@@ -27,11 +27,16 @@ its close instead, as an `exit_reason == "end"` trade.
 
 A `Target(weight, stop, take, max_bars)` attaches a bracket, with `stop` and
 `take` as **fractions of the entry price** and `max_bars` a bar count — the
-three barriers of Phase 3's triple-barrier labelling, so the parameterisation is
-shared on purpose.
+three barriers of Phase 4's triple-barrier labelling (`docs/labels.md`), so the
+parameterisation is shared on purpose.
 
-Brackets are checked intrabar against each completed bar's `high`/`low`:
+Brackets are checked intrabar against each completed bar's `open`/`high`/`low`:
 
+- **gaps fill at the open.** If a bar *opens* beyond a barrier -- an overnight
+  gap, common on an ETF whose underlying trades while it is closed -- the exit
+  fills at that open, not at the barrier price the market never traded at. A
+  long with a stop at 99 that opens at 97 loses 3%, not 1%. The open also
+  decides which barrier came first: opening beyond the take is a take.
 - **stop before take.** If a single bar's range covers both levels, the engine
   takes the stop. Real fills are path-dependent and unknowable from OHLC; the
   conservative assumption is that the adverse level came first. This biases
@@ -39,7 +44,7 @@ Brackets are checked intrabar against each completed bar's `high`/`low`:
 - **`max_bars`** counts completed bars since entry and exits at the next bar's
   open when it reaches zero.
 - Every bracket exit fills through the cost model, like any other fill — the
-  barrier price is the reference, not the guaranteed fill.
+  barrier price (or the gap open) is the reference, not the guaranteed fill.
 
 ## Fills, sizing, and allocation
 
@@ -92,7 +97,9 @@ trade row.
   not by the engine.
 - **`history` is sliced per bar.** `frame.iloc[:i]` each event is fine for
   5-minute runs over months; a multi-year 1-minute run makes this the
-  bottleneck. A rolling view is the fix when that run matters.
+  bottleneck — including the classical walk-forward sweeps in
+  `docs/benchmarks.md`, which run one `bt.run` per fold per config. A rolling
+  view is the fix when that run matters.
 - **No borrow cost, no financing, no dividends.** Shorts and overnight holds are
   free. Fine for intraday research; a cost-model extension before anything
   holds overnight for real.

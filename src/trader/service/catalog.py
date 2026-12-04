@@ -9,12 +9,20 @@ from __future__ import annotations
 
 import inspect
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from trader.config import Settings
 
 __all__ = [
     "AllocatorInfo",
+    "FeatureSetInfo",
+    "ModelSummary",
     "ParamInfo",
     "StrategyInfo",
     "list_allocators",
+    "list_feature_sets",
+    "list_models",
     "list_strategies",
 ]
 
@@ -41,6 +49,33 @@ class AllocatorInfo:
     name: str
     summary: str
     params: list[ParamInfo] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class FeatureSetInfo:
+    """One registered feature set: its name, blurb, and resolved columns."""
+
+    name: str
+    summary: str
+    columns: list[str]
+    context_capable: bool
+
+
+@dataclass(frozen=True)
+class ModelSummary:
+    """A registered model, trimmed to what a list view needs."""
+
+    id: str
+    name: str
+    created_at: str
+    model_type: str
+    horizon: int
+    context_horizons: list[int]
+    feature_set: str
+    window: int
+    barriers: dict[str, Any]
+    metrics: dict[str, Any]
+    symbols: list[str]
 
 
 def _summary(obj: object) -> str:
@@ -97,4 +132,45 @@ def list_allocators() -> list[AllocatorInfo]:
     return [
         AllocatorInfo(name=name, summary=_summary(cls), params=_params(cls.__init__))
         for name, cls in available_allocators().items()
+    ]
+
+
+def list_feature_sets() -> list[FeatureSetInfo]:
+    """Every registered feature set, sorted by name, with its base columns."""
+    from trader.features import available_feature_sets, get_feature_set
+
+    infos: list[FeatureSetInfo] = []
+    for name in available_feature_sets():
+        feature_set = get_feature_set(name)
+        spec = feature_set.resolve(base_horizon=5, context_horizons=())
+        infos.append(
+            FeatureSetInfo(
+                name=name,
+                summary=_summary(type(feature_set)),
+                columns=list(spec.columns),
+                context_capable=feature_set.context_capable,
+            )
+        )
+    return infos
+
+
+def list_models(settings: Settings) -> list[ModelSummary]:
+    """Every registered model under ``settings.models_dir``, newest first. No torch."""
+    from trader.models.registry import ModelRegistry
+
+    return [
+        ModelSummary(
+            id=info.id,
+            name=info.name,
+            created_at=info.created_at,
+            model_type=info.model_type,
+            horizon=info.base_horizon,
+            context_horizons=info.context_horizons,
+            feature_set=info.feature_set,
+            window=info.window,
+            barriers=info.barriers,
+            metrics=info.metrics,
+            symbols=info.symbols,
+        )
+        for info in ModelRegistry(settings.models_dir).list()
     ]

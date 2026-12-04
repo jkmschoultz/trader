@@ -4,8 +4,8 @@ An intraday trading system on the Saxo Bank OpenAPI: research and backtesting, p
 live trading, and a UI to drive all of it. The modelling centrepiece is a multi-timeframe LSTM
 classifier trained on triple-barrier labels.
 
-**Status: Phase 3 (FastAPI + React UI) in progress.** Phases 0-2 are complete and verified
-against sim. See [the plan](#roadmap) for what comes next.
+**Status: Phase 4 (features, triple-barrier labels, LSTM) in progress.** Phases 0-3 are
+complete and verified against sim. See [the plan](#roadmap) for what comes next.
 
 ## Setup
 
@@ -57,6 +57,7 @@ happens, `TRADER_SAXO__OAUTH_FLOW=pkce|secret` forces the choice.
 .venv/bin/trader data depth AAPL:xnas --asset-type Stock    # how far back Saxo actually serves bars
 .venv/bin/trader data backfill AAPL:xnas --asset-type Stock --horizon 1m,5m --since 90d
 .venv/bin/trader data coverage                  # what the local Parquet lake holds
+.venv/bin/trader data symbols                    # fetch Saxo symbols for every stored uic
 .venv/bin/trader data sessions AAPL:xnas --asset-type Stock # inferred trading hours, real gaps
 
 .venv/bin/trader backtest --symbol AAPL:xnas --symbol MSFT:xnas --asset-type Stock \
@@ -121,18 +122,18 @@ it, a test constructing `Settings()` would pick up live credentials.
 |---|---|
 | `src/trader/saxo/` | API client: auth, rate limiting, charts, streaming, trading |
 | `src/trader/data/` | Parquet lake, ingestion, session calendars, bar alignment |
-| `src/trader/features/` | Causal feature pipeline |
-| `src/trader/labels/` | Triple-barrier labelling |
-| `src/trader/models/` | Dataset windowing, LSTM, training, model registry |
-| `src/trader/strategies/` | `Strategy` ABC, registry, `ma_cross` and `orb` |
+| `src/trader/features/` | Causal feature pipeline ([docs/features.md](docs/features.md)) |
+| `src/trader/labels/` | Triple-barrier labelling ([docs/labels.md](docs/labels.md)) |
+| `src/trader/models/` | Dataset windowing, LSTM, training, model registry ([docs/model.md](docs/model.md)) |
+| `src/trader/strategies/` | `Strategy` ABC, registry, `ma_cross`, `orb`, `lstm` |
 | `src/trader/backtest/` | Event-driven engine, allocators, cost model, metrics |
 | `src/trader/service/` | Framework-agnostic orchestration shared by the CLI and the API |
 | `src/trader/api/` | FastAPI service: catalogue, lake, backtests, background jobs |
 | `src/trader/execution/` | Broker abstraction: paper and live |
 | `frontend/` | React/Vite/Tailwind UI |
 
-`saxo/`, `data/`, `strategies/`, `backtest/`, `service/`, `api/`, `frontend/`, and the config
-layer exist so far.
+`saxo/`, `data/`, `features/`, `labels/`, `models/`, `strategies/`, `backtest/`, `service/`,
+`api/`, `frontend/`, and the config layer exist so far. `execution/` arrives in Phase 5.
 
 ## Design notes
 
@@ -162,10 +163,17 @@ it lands, so an interrupted run loses at most the page in flight and a re-run pi
 is already stored, in both directions (topping up recent bars, and extending further into the
 past).
 
+**Series are keyed by Uic, labelled by symbol.** Partition paths stay numeric because a Saxo
+symbol can be reassigned while a Uic cannot. `data/instruments.json` is the side table that maps
+each `(asset_type, uic)` back to its symbol; a backfill records it automatically, and
+`trader data symbols` fills it in for a lake seeded before this existed. Coverage then reads
+`US500.I:CfdOnIndex:4913@1m: …` rather than the bare key.
+
 **The backtest engine cannot look ahead.** A strategy decides on the bar that just closed and
 the fill lands at the next bar's open — a price knowable at that instant. Bracket exits are
-checked intrabar against `high`/`low`, and when one bar spans both the stop and the target the
-stop wins, which biases bracketed strategies down (the safe direction). Strategies emit a
+checked intrabar against `high`/`low`; a bar that opens beyond a barrier (an overnight gap)
+exits at that open rather than at the barrier, and when one bar spans both the stop and the
+target the stop wins, which biases bracketed strategies down (the safe direction). Strategies emit a
 conviction in `[-1, 1]`; an `Allocator` turns the book's convictions into equity-fraction
 weights under a leverage cap. See [docs/backtest.md](docs/backtest.md).
 
@@ -175,9 +183,9 @@ weights under a leverage cap. See [docs/backtest.md](docs/backtest.md).
 |---|---|---|
 | 0 | Scaffold, OAuth2, rate-limited client | done, verified against sim |
 | 1 | Data layer, history-depth spike, session calendars | done, verified against sim |
-| 2 | Strategy interface + backtest engine | done |
-| 3 | FastAPI + React UI | in progress |
-| 4 | Features, triple-barrier labels, LSTM | |
+| 2 | Strategy interface + backtest engine | done, verified against sim |
+| 3 | FastAPI + React UI | done, verified against sim |
+| 4 | Features, triple-barrier labels, LSTM | in progress |
 | 5 | Paper trading | |
 | 6 | Live trading (gated) | |
 

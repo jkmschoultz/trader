@@ -24,6 +24,8 @@ data = [
 model = [
     "torch>=2.3",
     "scikit-learn>=1.5",
+    "lightgbm>=4.3",
+    "xgboost>=2.1",
 ]
 api = [
     "fastapi>=0.111",
@@ -33,6 +35,11 @@ api = [
 # Everything the API and its UI backend need: the data layer plus the web stack.
 ui = [
     "trader[data,api]",
+]
+# The model layer as well -- torch is ~1-2 GB, so it stays out of `ui`; install
+# `.[ui,model]` (or `.[full]`) to train from the Train tab.
+full = [
+    "trader[data,api,model]",
 ]
 dev = [
     "pytest>=8.2",
@@ -62,3 +69,9 @@ select = ["E", "F", "I", "UP", "B"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+# importlib mode lets two test files share a basename without an __init__.py
+# (e.g. tests/features/ and tests/models/ both wanting test_pipeline.py).
+addopts = "--import-mode=importlib"
+markers = [
+    "slow: trains a tiny model; skip with -m 'not slow'",
+]

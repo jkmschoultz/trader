@@ -10,14 +10,23 @@
     trader data depth SYMBOL          # how much history Saxo serves
     trader data backfill SYMBOL       # fetch bars into the Parquet lake
     trader data coverage              # what the lake holds
+    trader data symbols               # fetch Saxo symbols for every stored uic
     trader data sessions SYMBOL       # inferred trading hours and real gaps
 
     trader backtest --symbol SYMBOL --strategy NAME   # run a strategy over stored bars
 
+    trader features list                    # registered feature sets
+    trader features build --symbol SYMBOL   # compute model features from the lake
+    trader labels --symbol SYMBOL           # triple-barrier label balance
+    trader train --symbol SYMBOL ...        # train an LSTM and register it
+    trader tune --symbol SYMBOL --grid K=v1,v2   # walk-forward grid sweep
+    trader models list|show                 # browse the model registry
+
     trader serve                      # run the API + UI (needs the [api] extra)
 
-The ``data`` and ``backtest`` subcommands need the optional data dependencies
-(``pip install -e ".[data]"``); ``serve`` also needs ``[api]``.
+The ``data``, ``backtest``, ``features``, ``labels``, and ``models`` subcommands
+need the optional data dependencies (``pip install -e ".[data]"``); ``train``
+also needs ``[model]`` and ``serve`` also needs ``[api]``.
 """
 
 from __future__ import annotations
@@ -88,6 +97,32 @@ def _require_backtest_extra():
         raise UsageError(
             f"the backtest command needs the optional data dependencies ({exc}). "
             'Install them with:  pip install -e ".[data]"'
+        ) from exc
+
+
+def _require_model_extra(model_type: str = "lstm"):
+    """Import the model layer, or explain the ``[model]`` extra.
+
+    ``model_type="gbm"`` needs lightgbm, ``"xgb"`` needs xgboost; anything else
+    needs torch. sklearn and the ``trader.models`` package are needed either way.
+    """
+    try:
+        import sklearn  # noqa: F401, PLC0415
+
+        if model_type == "gbm":
+            import lightgbm  # noqa: F401, PLC0415
+        elif model_type == "xgb":
+            import xgboost  # noqa: F401, PLC0415
+        else:
+            import torch  # noqa: F401, PLC0415
+
+        from trader import models  # noqa: PLC0415
+
+        return models
+    except ImportError as exc:  # pragma: no cover - environment-dependent
+        raise UsageError(
+            f"this command needs the optional model dependencies ({exc}). "
+            'Install them with:  pip install -e ".[model]"'
         ) from exc
 
 
@@ -292,13 +327,23 @@ async def _cmd_data_depth(settings: Settings, args) -> int:
 
 async def _cmd_data_backfill(settings: Settings, args) -> int:
     _, _, _, ingest, lake_mod = _require_data_extra()
+    from trader.data.instruments import InstrumentRegistry  # noqa: PLC0415
 
     horizons = [parse_horizon(h) for h in args.horizon.split(",")]
     since = _parse_since(args.since)
 
     store = lake_mod.BarLake(settings.data_dir)
+    registry = InstrumentRegistry(settings.data_dir)
     async with SaxoClient(settings) as client:
         instrument = await _resolve(client, args.symbol, args.asset_type)
+        registry.put(
+            instrument.asset_type,
+            instrument.uic,
+            symbol=instrument.symbol,
+            description=instrument.description,
+            currency=instrument.currency,
+            exchange_id=instrument.exchange_id,
+        )
         print(f"{instrument.symbol} -> uic {instrument.uic} ({instrument.asset_type})")
         if since:
             print(f"Fetching back to {since:%Y-%m-%d %H:%M} UTC into {store.root}\n")
@@ -325,25 +370,55 @@ async def _cmd_data_backfill(settings: Settings, args) -> int:
         key = lake_mod.SeriesKey(instrument.asset_type, instrument.uic, horizon)
         coverage = store.coverage(key)
         if coverage:
-            print(coverage)
+            print(lake_mod.coverage_line(coverage, instrument.symbol))
     return 0
 
 
 def _cmd_data_coverage(settings: Settings, args) -> int:
     _, _, _, _, lake_mod = _require_data_extra()
+    from trader.data.instruments import InstrumentRegistry  # noqa: PLC0415
 
     store = lake_mod.BarLake(settings.data_dir)
+    registry = InstrumentRegistry(settings.data_dir)
     keys = store.series()
     if not keys:
         print(f"No series stored under {store.root}. Run: trader data backfill SYMBOL")
         return 1
 
+    unnamed = {(k.asset_type, k.uic) for k in keys if not registry.symbol_for(k.asset_type, k.uic)}
+
     print(f"Lake: {store.root}\n")
     for key in keys:
         coverage = store.coverage(key)
         if coverage:
-            print(coverage)
+            print(lake_mod.coverage_line(coverage, registry.symbol_for(key.asset_type, key.uic)))
     print(f"\n{len(keys)} series.")
+    if unnamed:
+        print(f"{len(unnamed)} uic(s) have no symbol yet. Run: trader data symbols")
+    return 0
+
+
+async def _cmd_data_symbols(settings: Settings, args) -> int:
+    _require_data_extra()
+    from trader.data.instruments import InstrumentRegistry  # noqa: PLC0415
+    from trader.service.data import refresh_symbols  # noqa: PLC0415
+
+    records = await refresh_symbols(
+        settings, refresh=args.refresh, progress=lambda msg: print(f"  fetched {msg}")
+    )
+    if not records:
+        print("The lake is empty. Run: trader data backfill SYMBOL")
+        return 1
+
+    width = max((len(r.symbol) for r in records if r.symbol), default=1)
+    for record in records:
+        symbol = record.symbol or "?"
+        updated = f"{record.updated:%Y-%m-%d}" if record.updated else "-"
+        print(
+            f"{symbol:<{width}}  {record.asset_type:<14} uic {record.uic:<9} "
+            f"{record.currency:<4} {updated}  {record.description}"
+        )
+    print(f"\n{len(records)} instruments in {InstrumentRegistry(settings.data_dir).path}")
     return 0
 
 
@@ -470,6 +545,384 @@ async def _cmd_backtest(settings: Settings, args) -> int:
     return 0
 
 
+# ----------------------------------------------------------------------- features
+
+
+def _cmd_features_list(settings: Settings) -> int:
+    _require_data_extra()
+    from trader.service.catalog import list_feature_sets  # noqa: PLC0415
+
+    for info in list_feature_sets():
+        tag = "  (multi-timeframe)" if info.context_capable else ""
+        print(f"{info.name}{tag}")
+        if info.summary:
+            print(f"  {info.summary}")
+        print(f"  {len(info.columns)} columns: {', '.join(info.columns)}\n")
+    return 0
+
+
+async def _cmd_features_build(settings: Settings, args) -> int:
+    _require_data_extra()
+    from pydantic import ValidationError  # noqa: PLC0415
+
+    from trader.service.errors import ServiceError  # noqa: PLC0415
+    from trader.service.features import FeatureBuildSpec, run_feature_build  # noqa: PLC0415
+
+    context = args.context.split(",") if args.context else []
+    try:
+        spec = FeatureBuildSpec(
+            symbols=[args.symbol],
+            uics=[args.uic] if args.uic is not None else [],
+            asset_type=args.asset_type,
+            exchange=args.exchange,
+            horizon=args.horizon,
+            context_horizons=context,
+            since=args.since,
+            feature_set=args.feature_set,
+            persist=args.persist,
+        )
+    except ValidationError as exc:
+        raise UsageError(_first_error(exc)) from exc
+
+    try:
+        summaries = await run_feature_build(settings, spec)
+    except ServiceError as exc:
+        raise UsageError(str(exc)) from exc
+
+    for summary in summaries:
+        print(f"\n{summary['key']}  ({summary['label']})  {summary['feature_set']}")
+        print(f"  rows        {summary['rows']:,}")
+        print(f"  columns     {len(summary['columns'])}")
+        print(f"  warmup      {summary['warmup']} bars")
+        print(f"  nan rows    {summary['nan_rows']:,}")
+        print(f"  span        {summary['first']} -> {summary['last']}")
+        print(f"  digest      {summary['digest'][:12]}")
+        if spec.persist:
+            print(f"  written     {summary['persisted_files']} file(s)")
+    return 0
+
+
+# ------------------------------------------------------------------------- labels
+
+
+async def _cmd_labels(settings: Settings, args) -> int:
+    _require_data_extra()
+    from pydantic import ValidationError  # noqa: PLC0415
+
+    from trader.service.errors import ServiceError  # noqa: PLC0415
+    from trader.service.labels import LabelSpec, run_labelling  # noqa: PLC0415
+
+    try:
+        spec = LabelSpec(
+            symbols=[args.symbol],
+            uics=[args.uic] if args.uic is not None else [],
+            asset_type=args.asset_type,
+            exchange=args.exchange,
+            horizon=args.horizon,
+            since=args.since,
+            stop=args.stop,
+            take=args.take,
+            max_bars=args.max_bars,
+            min_return=args.min_return,
+            barrier_scale=args.barrier_scale,
+        )
+    except ValidationError as exc:
+        raise UsageError(_first_error(exc)) from exc
+
+    try:
+        summary = await run_labelling(settings, spec)
+    except ServiceError as exc:
+        raise UsageError(str(exc)) from exc
+
+    barriers = summary["barriers"]
+    print(
+        f"\nbarriers: stop={barriers['stop']} take={barriers['take']} "
+        f"max_bars={barriers['max_bars']}  min_return={args.min_return}"
+        + ("  (stop/take in ATRs)" if barriers.get("scale") == "atr" else "")
+    )
+    print(f"events:   {summary['n_events']:,}")
+    counts, pct = summary["class_counts"], summary["class_pct"]
+    for cls, name in ((-1, "down (-1)"), (0, "flat ( 0)"), (1, "up   (+1)")):
+        print(f"  {name}   {counts[cls]:>8,}   {pct[cls]:>7.1%}")
+    breakdown = summary["barrier_breakdown"]
+    print(
+        f"barrier:  stop {breakdown['stop']:,}  take {breakdown['take']:,}  "
+        f"time {breakdown['time']:,}"
+    )
+    print(f"mean |ret|:       {summary['mean_abs_ret']}")
+    print(f"median bars held: {summary['median_bars_held']}")
+
+    if len(summary["per_symbol"]) > 1:
+        print("\nper symbol:")
+        for label, item in summary["per_symbol"].items():
+            print(f"  {label:<12} {item['n_events']:,} events  {item['class_pct']}")
+    return 0
+
+
+# -------------------------------------------------------------------------- train
+
+
+async def _cmd_train(settings: Settings, args) -> int:
+    _require_model_extra(args.model_type)
+    from pydantic import ValidationError  # noqa: PLC0415
+
+    from trader.service.errors import ServiceError  # noqa: PLC0415
+    from trader.service.training import TrainingSpec, run_training  # noqa: PLC0415
+
+    context = args.context.split(",") if args.context else []
+    try:
+        spec = TrainingSpec(
+            symbols=args.symbol,
+            uics=args.uic,
+            asset_type=args.asset_type,
+            exchange=args.exchange,
+            name=args.name,
+            model_type=args.model_type,
+            horizon=args.horizon,
+            context_horizons=context,
+            feature_set=args.feature_set,
+            stop=args.stop,
+            take=args.take,
+            max_bars=args.max_bars,
+            min_return=args.min_return,
+            barrier_scale=args.barrier_scale,
+            window=args.window,
+            train_end=args.train_end,
+            val_end=args.val_end,
+            embargo_bars=args.embargo_bars,
+            since=args.since,
+            hidden=args.hidden,
+            layers=args.layers,
+            dropout=args.dropout,
+            bidirectional=args.bidirectional,
+            epochs=args.epochs,
+            batch_size=args.batch_size,
+            num_leaves=args.num_leaves,
+            n_estimators=args.n_estimators,
+            max_depth=args.max_depth,
+            min_child_samples=args.min_child_samples,
+            subsample=args.subsample,
+            colsample_bytree=args.colsample_bytree,
+            lr=args.lr,
+            use_sample_weights=args.sample_weights,
+            seed=args.seed,
+            device=args.device,
+        )
+    except ValidationError as exc:
+        raise UsageError(_first_error(exc)) from exc
+
+    last = [0.0]
+
+    def _progress(value: float) -> None:
+        if value - last[0] >= 0.05 or value >= 1.0:
+            last[0] = value
+            print(f"  ... {value:5.0%}", end="\r", flush=True)
+
+    try:
+        result = await run_training(settings, spec, progress=_progress)
+    except ServiceError as exc:
+        raise UsageError(str(exc)) from exc
+
+    print(" " * 20, end="\r")
+    metrics = result["metrics"]
+    print(f"\nmodel_id: {result['model_id']}")
+    print("metrics:")
+    for key in ("val_acc", "val_macro_f1", "test_acc", "test_macro_f1"):
+        if key in metrics:
+            print(f"  {key:<16} {metrics[key]}")
+    report = result["report"]
+    confusions = (("val", report.get("val_confusion")), ("test", report.get("test_confusion")))
+    for name, matrix in confusions:
+        if matrix:
+            print(f"{name} confusion (rows = true down/flat/up):")
+            for row in matrix:
+                print("  " + "  ".join(f"{v:>6}" for v in row))
+    for name in ("val", "test"):
+        _print_skill(name, metrics, report.get("confidence", {}).get(name))
+    return 0
+
+
+def _print_skill(name: str, metrics: dict, table: list | None) -> None:
+    """Does a bigger edge (p(up) - p(down)) mean better odds? See trader.models.confidence."""
+    if f"{name}_dir_auc" not in metrics:
+        return
+
+    def pct(key: str) -> str:
+        value = metrics.get(f"{name}_{key}")
+        return "  n/a" if value is None or value != value else f"{value:5.1%}"
+
+    print(f"{name} direction skill (edge = p(up) - p(down)):")
+    print(f"  up-vs-down AUC     {metrics[f'{name}_dir_auc']:.3f}   (0.5 = no skill)")
+    print(f"  top 10% edge       {pct('long_top10')} up     (all bars: {pct('up_rate')})")
+    print(f"  bottom 10% edge    {pct('short_top10')} down   (all bars: {pct('down_rate')})")
+    print(f"  |edge| > 0.15      {pct('signal_share')} of bars, {pct('signal_hit')} pointed right")
+    if table:
+        print("  by edge quintile:   edge range          up    down")
+        for row in table:
+            span = f"{row['edge_lo']:+.2f} .. {row['edge_hi']:+.2f}"
+            print(f"                      {span:<16} {row['up']:5.1%}  {row['down']:5.1%}")
+
+
+# --------------------------------------------------------------------------- tune
+
+
+def _parse_grid(items: list[str]) -> dict[str, list[object]]:
+    """Turn ``["window=16,32", "lr=1e-3,3e-4"]`` into ``{"window": [16, 32], ...}``."""
+    from trader.service.inputs import coerce_scalar  # noqa: PLC0415
+
+    grid: dict[str, list[object]] = {}
+    for item in items:
+        if "=" not in item:
+            raise UsageError(f"--grid must be KEY=v1,v2 (got {item!r})")
+        key, _, raw = item.partition("=")
+        values = [coerce_scalar(v.strip()) for v in raw.split(",") if v.strip()]
+        if not values:
+            raise UsageError(f"--grid {key}: no values")
+        grid[key.strip()] = values
+    return grid
+
+
+async def _cmd_tune(settings: Settings, args) -> int:
+    is_model = args.strategy in ("lstm", "gbm", "xgb")
+    if is_model:
+        # a model sweep trains whatever --strategy names (it becomes the model_type)
+        _require_model_extra(args.strategy)
+    else:
+        _require_backtest_extra()
+    from pathlib import Path  # noqa: PLC0415
+
+    from pydantic import ValidationError  # noqa: PLC0415
+
+    from trader.service.errors import ServiceError  # noqa: PLC0415
+    from trader.service.tuning import TuningSpec, render, run_tuning, save_report  # noqa: PLC0415
+
+    context = args.context.split(",") if args.context else []
+    try:
+        spec = TuningSpec(
+            strategy=args.strategy,
+            params=_parse_params(args.param),
+            base=dict(
+                symbols=args.symbol,
+                uics=args.uic,
+                asset_type=args.asset_type,
+                exchange=args.exchange,
+                name=args.name,
+                model_type=args.model_type,
+                horizon=args.horizon,
+                context_horizons=context,
+                feature_set=args.feature_set,
+                stop=args.stop,
+                take=args.take,
+                max_bars=args.max_bars,
+                min_return=args.min_return,
+                barrier_scale=args.barrier_scale,
+                window=args.window,
+                embargo_bars=args.embargo_bars,
+                since=args.since,
+                hidden=args.hidden,
+                layers=args.layers,
+                dropout=args.dropout,
+                bidirectional=args.bidirectional,
+                epochs=args.epochs,
+                batch_size=args.batch_size,
+                num_leaves=args.num_leaves,
+                n_estimators=args.n_estimators,
+                max_depth=args.max_depth,
+                min_child_samples=args.min_child_samples,
+                subsample=args.subsample,
+                colsample_bytree=args.colsample_bytree,
+                lr=args.lr,
+                use_sample_weights=args.sample_weights,
+                seed=args.seed,
+                device=args.device,
+            ),
+            cv=dict(
+                folds=args.folds,
+                mode=args.cv_mode,
+                train_days=args.train_days,
+                val_days=args.val_days,
+                test_days=args.test_days,
+                step_days=args.step_days,
+                fee_bps=args.fee_bps,
+                spread_bps=args.spread_bps,
+                slippage_bps=args.slippage_bps,
+                allocator=args.allocator,
+                leverage=args.leverage,
+                threshold=args.threshold,
+                on_no_signal=args.on_no_signal,
+            ),
+            grid=_parse_grid(args.grid),
+            top_k=args.top,
+            max_workers=args.workers,
+        )
+    except ValidationError as exc:
+        raise UsageError(_first_error(exc)) from exc
+
+    last = [0.0]
+
+    # an in-place percentage suits a terminal; piped to a log it is noise, and
+    # the per-config lines below carry the same information
+    interactive = sys.stdout.isatty()
+
+    def _progress(value: float) -> None:
+        if interactive and (value - last[0] >= 0.02 or value >= 1.0):
+            last[0] = value
+            print(f"  ... {value:5.0%}", end="\r", flush=True)
+
+    def _message(text: str) -> None:
+        clear = " " * 20 + "\r" if interactive else ""
+        print(f"{clear}{datetime.now():%H:%M:%S}  {text}", flush=True)
+
+    try:
+        report = await run_tuning(settings, spec, progress=_progress, on_message=_message)
+    except ServiceError as exc:
+        raise UsageError(str(exc)) from exc
+
+    if interactive:
+        print(" " * 20, end="\r")
+    print(render(report))
+    if args.out:
+        path = save_report(report, Path(args.out))
+        print(f"\nreport: {path}")
+    return 0
+
+
+# ------------------------------------------------------------------------- models
+
+
+def _cmd_models_list(settings: Settings) -> int:
+    _require_data_extra()
+    from trader.service.catalog import list_models  # noqa: PLC0415
+
+    rows = list_models(settings)
+    if not rows:
+        print(f"No models under {settings.models_dir}. Train one: trader train ...")
+        return 1
+    for model in rows:
+        ctx = f"+{','.join(map(str, model.context_horizons))}" if model.context_horizons else ""
+        f1 = model.metrics.get("test_macro_f1", model.metrics.get("val_macro_f1", "?"))
+        print(
+            f"{model.id:<40} {model.feature_set:<9} {model.horizon}m{ctx:<8} "
+            f"w{model.window:<4} f1={f1}"
+        )
+    print(f"\n{len(rows)} model(s).")
+    return 0
+
+
+def _cmd_models_show(settings: Settings, args) -> int:
+    _require_data_extra()
+    import json  # noqa: PLC0415
+
+    from trader.models.registry import ModelNotFound, ModelRegistry  # noqa: PLC0415
+
+    try:
+        manifest = ModelRegistry(settings.models_dir).manifest(args.model_id)
+    except ModelNotFound as exc:
+        raise UsageError(str(exc)) from exc
+    print(json.dumps(manifest, indent=2))
+    return 0
+
+
 # -------------------------------------------------------------------------- serve
 
 
@@ -537,6 +990,16 @@ def _first_error(exc: Exception) -> str:
         return str(exc)
 
 
+def _add_gbm_args(parser: argparse.ArgumentParser) -> None:
+    """LightGBM hyperparameters shared by ``train`` and ``tune`` (used when --model-type gbm)."""
+    parser.add_argument("--num-leaves", type=int, default=31)
+    parser.add_argument("--n-estimators", type=int, default=400)
+    parser.add_argument("--max-depth", type=int, default=-1, help="-1 = no limit")
+    parser.add_argument("--min-child-samples", type=int, default=20)
+    parser.add_argument("--subsample", type=float, default=0.8)
+    parser.add_argument("--colsample-bytree", type=float, default=0.8)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="trader", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -592,6 +1055,13 @@ def _build_parser() -> argparse.ArgumentParser:
 
     data_sub.add_parser("coverage", help="what the lake currently holds")
 
+    symbols_p = data_sub.add_parser("symbols", help="fetch Saxo symbols for every uic in the lake")
+    symbols_p.add_argument(
+        "--refresh",
+        action="store_true",
+        help="re-fetch every uic, not only those with no recorded symbol",
+    )
+
     sessions_p = data_sub.add_parser("sessions", help="inferred trading hours and real gaps")
     sessions_p.add_argument("symbol")
     sessions_p.add_argument("--asset-type")
@@ -640,6 +1110,173 @@ def _build_parser() -> argparse.ArgumentParser:
     backtest_p.add_argument("--leverage", type=float, default=1.0, help="gross exposure cap")
     backtest_p.add_argument("--out", type=_path, help="write a JSON report here")
 
+    features_p = sub.add_parser("features", help="build causal model features from the lake")
+    features_sub = features_p.add_subparsers(dest="features_command", required=True)
+    features_sub.add_parser("list", help="registered feature sets and their columns")
+    fb = features_sub.add_parser("build", help="compute features for a symbol and summarise")
+    fb.add_argument("--symbol", required=True)
+    fb.add_argument("--uic", type=int, help="skip symbol resolution")
+    fb.add_argument("--asset-type", help="asset type (default Stock)")
+    fb.add_argument("--exchange", help="preferred exchange suffix for a bare ticker, e.g. xnas")
+    fb.add_argument("--horizon", default="5m", help="base bar size (default 5m)")
+    fb.add_argument("--context", help="comma-separated context horizons, e.g. 15m,1h")
+    fb.add_argument("--feature-set", default="price_v1", help="registered feature set")
+    fb.add_argument("--since", help="YYYY-MM-DD, an ISO timestamp, 90d, 2y, or 'all'")
+    fb.add_argument("--persist", action="store_true", help="also write to the feature cache")
+
+    labels_p = sub.add_parser("labels", help="triple-barrier label balance for a symbol")
+    labels_p.add_argument("--symbol", required=True)
+    labels_p.add_argument("--uic", type=int, help="skip symbol resolution")
+    labels_p.add_argument("--asset-type", help="asset type (default Stock)")
+    labels_p.add_argument("--exchange", help="preferred exchange suffix for a bare ticker")
+    labels_p.add_argument("--horizon", default="5m", help="bar size (default 5m)")
+    labels_p.add_argument("--stop", type=float, default=0.005, help="stop fraction (default 0.005)")
+    labels_p.add_argument("--take", type=float, default=0.01, help="take fraction (default 0.01)")
+    labels_p.add_argument("--max-bars", type=int, default=24, help="vertical barrier (default 24)")
+    labels_p.add_argument("--min-return", type=float, default=0.0, help="timeout deadband")
+    labels_p.add_argument(
+        "--barrier-scale",
+        choices=("fraction", "atr"),
+        default="fraction",
+        help="stop/take units: price fractions (0.01 = 1%%) or multiples of ATR",
+    )
+    labels_p.add_argument("--since", help="YYYY-MM-DD, an ISO timestamp, 90d, 2y, or 'all'")
+
+    train_p = sub.add_parser("train", help="train a model and register it (needs [model])")
+    train_p.add_argument("--symbol", action="append", required=True, metavar="SYMBOL")
+    train_p.add_argument("--uic", action="append", type=int, default=[])
+    train_p.add_argument("--asset-type")
+    train_p.add_argument("--exchange")
+    train_p.add_argument("--name", default="lstm", help="registry name prefix")
+    train_p.add_argument(
+        "--model-type",
+        choices=("lstm", "gbm", "xgb"),
+        default="lstm",
+        help="model family (default lstm); xgb = XGBoost trees, on CUDA when available",
+    )
+    train_p.add_argument("--horizon", default="5m")
+    train_p.add_argument("--context", help="comma-separated context horizons, e.g. 15m,1h")
+    train_p.add_argument("--feature-set", default="price_v1")
+    train_p.add_argument("--stop", type=float, default=0.005)
+    train_p.add_argument("--take", type=float, default=0.01)
+    train_p.add_argument("--max-bars", type=int, default=24)
+    train_p.add_argument("--min-return", type=float, default=0.0)
+    train_p.add_argument(
+        "--barrier-scale",
+        choices=("fraction", "atr"),
+        default="fraction",
+        help="stop/take units: price fractions (0.01 = 1%%) or multiples of ATR",
+    )
+    train_p.add_argument("--window", type=int, default=32, help="sequence length in bars")
+    train_p.add_argument("--train-end", required=True, help="train/val boundary date")
+    train_p.add_argument("--val-end", required=True, help="val/test boundary date")
+    train_p.add_argument("--embargo-bars", type=int, help="default window + max_bars")
+    train_p.add_argument("--since", help="YYYY-MM-DD, an ISO timestamp, 90d, 2y, or 'all'")
+    train_p.add_argument("--hidden", type=int, default=64)
+    train_p.add_argument("--layers", type=int, default=2)
+    train_p.add_argument("--dropout", type=float, default=0.2)
+    train_p.add_argument("--bidirectional", action="store_true")
+    train_p.add_argument("--epochs", type=int, default=40)
+    train_p.add_argument("--batch-size", type=int, default=128)
+    _add_gbm_args(train_p)
+    train_p.add_argument(
+        "--lr", type=float, help="learning rate (default: 1e-3 for lstm, 0.05 for gbm / xgb)"
+    )
+    train_p.add_argument(
+        "--sample-weights", action="store_true", help="weight by return / uniqueness"
+    )
+    train_p.add_argument("--seed", type=int, default=0)
+    train_p.add_argument(
+        "--device", default="auto", help="LSTM / xgb device: auto (CUDA if available), cuda, cpu"
+    )
+
+    tune_p = sub.add_parser("tune", help="walk-forward grid sweep over a strategy's knobs")
+    tune_p.add_argument("--symbol", action="append", required=True, metavar="SYMBOL")
+    tune_p.add_argument("--uic", action="append", type=int, default=[])
+    tune_p.add_argument("--asset-type")
+    tune_p.add_argument("--exchange")
+    tune_p.add_argument("--name", default="lstm", help="registry name prefix")
+    tune_p.add_argument(
+        "--strategy",
+        default="lstm",
+        help="registered strategy to sweep: lstm, gbm, xgb (model), or ma_cross / orb (classical)",
+    )
+    tune_p.add_argument(
+        "--model-type",
+        choices=("lstm", "gbm", "xgb"),
+        default="lstm",
+        help="model family for a model sweep",
+    )
+    tune_p.add_argument(
+        "--param",
+        action="append",
+        default=[],
+        metavar="K=V",
+        help="fixed strategy param for a classical sweep, e.g. --param flat_eod=true; repeatable",
+    )
+    tune_p.add_argument("--horizon", default="15m")
+    tune_p.add_argument("--context", help="comma-separated context horizons, e.g. 1h,4h")
+    tune_p.add_argument("--feature-set", default="price_v1")
+    tune_p.add_argument("--stop", type=float, default=0.005)
+    tune_p.add_argument("--take", type=float, default=0.01)
+    tune_p.add_argument("--max-bars", type=int, default=24)
+    tune_p.add_argument("--min-return", type=float, default=0.0)
+    tune_p.add_argument(
+        "--barrier-scale",
+        choices=("fraction", "atr"),
+        default="fraction",
+        help="stop/take units: price fractions (0.01 = 1%%) or multiples of ATR",
+    )
+    tune_p.add_argument("--window", type=int, default=32)
+    tune_p.add_argument("--embargo-bars", type=int, help="default window + max_bars")
+    tune_p.add_argument("--since", help="YYYY-MM-DD, an ISO timestamp, 90d, 2y, or 'all'")
+    tune_p.add_argument("--hidden", type=int, default=64)
+    tune_p.add_argument("--layers", type=int, default=2)
+    tune_p.add_argument("--dropout", type=float, default=0.2)
+    tune_p.add_argument("--bidirectional", action="store_true")
+    tune_p.add_argument("--epochs", type=int, default=40)
+    tune_p.add_argument("--batch-size", type=int, default=128)
+    _add_gbm_args(tune_p)
+    tune_p.add_argument(
+        "--lr", type=float, help="learning rate (default: 1e-3 for lstm, 0.05 for gbm / xgb)"
+    )
+    tune_p.add_argument("--sample-weights", action="store_true")
+    tune_p.add_argument("--seed", type=int, default=0)
+    tune_p.add_argument(
+        "--device", default="auto", help="LSTM / xgb device: auto (CUDA if available), cuda, cpu"
+    )
+    tune_p.add_argument("--folds", type=int, default=5)
+    tune_p.add_argument("--cv-mode", choices=("rolling", "anchored"), default="rolling")
+    tune_p.add_argument("--train-days", type=float, default=365.0)
+    tune_p.add_argument("--val-days", type=float, default=45.0)
+    tune_p.add_argument("--test-days", type=float, default=45.0)
+    tune_p.add_argument("--step-days", type=float, help="origin step (default: test-days)")
+    tune_p.add_argument("--fee-bps", type=float, default=0.0)
+    tune_p.add_argument("--spread-bps", type=float, default=0.0)
+    tune_p.add_argument("--slippage-bps", type=float, default=0.0)
+    tune_p.add_argument("--allocator", default="equal-weight")
+    tune_p.add_argument("--leverage", type=float, default=1.0)
+    tune_p.add_argument("--threshold", type=float, default=0.15)
+    tune_p.add_argument("--on-no-signal", choices=("hold", "flat"), default="hold")
+    tune_p.add_argument(
+        "--grid",
+        action="append",
+        required=True,
+        metavar="KEY=v1,v2",
+        help="field to sweep, e.g. --grid window=16,32 --grid stop=0.004,0.008",
+    )
+    tune_p.add_argument("--top", type=int, default=5, help="configs to keep in report['top']")
+    tune_p.add_argument(
+        "--workers", type=int, default=0, help="parallel configs (0 = auto, 1 = in-process)"
+    )
+    tune_p.add_argument("--out", help="also write the full JSON report here")
+
+    models_p = sub.add_parser("models", help="browse the trained-model registry")
+    models_sub = models_p.add_subparsers(dest="models_command", required=True)
+    models_sub.add_parser("list", help="every registered model")
+    models_show = models_sub.add_parser("show", help="the full manifest of one model")
+    models_show.add_argument("model_id")
+
     serve_p = sub.add_parser("serve", help="run the API and, if built, the UI")
     serve_p.add_argument("--host", default="127.0.0.1")
     serve_p.add_argument("--port", type=int, default=8000)
@@ -684,10 +1321,28 @@ def main(argv: list[str] | None = None) -> int:
                 return asyncio.run(_cmd_data_backfill(settings, args))
             if args.data_command == "coverage":
                 return _cmd_data_coverage(settings, args)
+            if args.data_command == "symbols":
+                return asyncio.run(_cmd_data_symbols(settings, args))
             if args.data_command == "sessions":
                 return asyncio.run(_cmd_data_sessions(settings, args))
         elif args.command == "backtest":
             return asyncio.run(_cmd_backtest(settings, args))
+        elif args.command == "features":
+            if args.features_command == "list":
+                return _cmd_features_list(settings)
+            if args.features_command == "build":
+                return asyncio.run(_cmd_features_build(settings, args))
+        elif args.command == "labels":
+            return asyncio.run(_cmd_labels(settings, args))
+        elif args.command == "train":
+            return asyncio.run(_cmd_train(settings, args))
+        elif args.command == "tune":
+            return asyncio.run(_cmd_tune(settings, args))
+        elif args.command == "models":
+            if args.models_command == "list":
+                return _cmd_models_list(settings)
+            if args.models_command == "show":
+                return _cmd_models_show(settings, args)
         elif args.command == "serve":
             return _cmd_serve(settings, args)
     except ReauthRequired as exc:

@@ -3,10 +3,15 @@ import type {
   AuthStatus,
   BacktestSpec,
   BarsResponse,
+  FeatureSetInfo,
   InstrumentHit,
   Job,
+  ModelInfo,
+  ModelSummary,
   SeriesInfo,
   StrategyInfo,
+  TrainingSpec,
+  TuningSpec,
 } from "./types";
 
 export class ApiError extends Error {
@@ -45,6 +50,7 @@ export const api = {
 
   strategies: () => request<StrategyInfo[]>("/catalog/strategies"),
   allocators: () => request<AllocatorInfo[]>("/catalog/allocators"),
+  featureSets: () => request<FeatureSetInfo[]>("/catalog/feature-sets"),
 
   series: () => request<SeriesInfo[]>("/lake/series"),
   bars: (params: {
@@ -79,6 +85,25 @@ export const api = {
 
   submitBackfill: (spec: Record<string, unknown>) =>
     request<{ job_id: string }>("/lake/backfill", {
+      method: "POST",
+      body: JSON.stringify(spec),
+    }),
+
+  refreshSymbols: (refresh = false) =>
+    request<{ job_id: string }>(`/lake/symbols?refresh=${refresh ? "true" : "false"}`, {
+      method: "POST",
+    }),
+
+  submitTraining: (spec: TrainingSpec) =>
+    request<{ job_id: string }>("/training", {
+      method: "POST",
+      body: JSON.stringify(spec),
+    }),
+  models: () => request<ModelSummary[]>("/models"),
+  model: (id: string) => request<ModelInfo>(`/models/${id}`),
+
+  submitTuning: (spec: TuningSpec) =>
+    request<{ job_id: string }>("/tuning", {
       method: "POST",
       body: JSON.stringify(spec),
     }),
